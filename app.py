@@ -134,7 +134,8 @@ def load(data):
         converted = clean_numeric(raw[c])
         if filled and converted.notna().sum() >= 0.9 * filled:
             numbers[c] = converted
-    return raw, numbers
+    dates = [c for c in raw.columns if read_dates(raw[c].dropna().head(500)) is not None]
+    return raw, numbers, dates
 
 
 def short(x):
@@ -209,7 +210,7 @@ if file is None:
     st.stop()
 
 try:
-    raw, numbers = load(file.getvalue())
+    raw, numbers, dates = load(file.getvalue())
 except (pd.errors.ParserError, pd.errors.EmptyDataError, UnicodeDecodeError) as err:
     st.error(f"Could not read this CSV: {err}")
     st.stop()
@@ -227,17 +228,18 @@ ROWS, NONE = "(count rows)", "(none)"
 useful = [c for c in numbers if not words(c) & {"id", "index", "unnamed", "code", "year", "month"}]
 guess_value = pick(useful, ["values", "value", "amount", "total", "sales", "revenue", "balance", "price"])
 if guess_value is None:
-    guess_value = useful[0] if useful else ROWS
+    counters = {"n", "num", "number", "count"}
+    guess_value = next((c for c in useful if not words(c) & counters), ROWS)
 value_options = [ROWS] + list(numbers)
 value_col = st.sidebar.selectbox("Number to analyse", value_options, index=value_options.index(guess_value))
 
 guess_date = NONE
 for name in ["period", "date", "datetime", "timestamp", "time", "month", "year"]:
     found = pick(cols, [name])
-    if found is not None and read_dates(raw[found]) is not None:
+    if found in dates:
         guess_date = found
         break
-date_options = [NONE] + cols
+date_options = [NONE] + dates
 date_choice = st.sidebar.selectbox("Date column", date_options, index=date_options.index(guess_date))
 
 categories = [c for c in cols if 2 <= raw[c].nunique() <= 200]
@@ -472,26 +474,40 @@ with sector_tab:
                                               "change": "{:+,.0f}", "change_%": "{:+.1f}%"}), width="stretch")
 
 with race:
-    if sectors is None or trend is None or len(trend) < 2:
-        st.info("The race needs a date column, a 'Group by' column and at least two periods.")
+    if sectors is None or len(sectors) < 2:
+        st.info("The race needs a 'Group by' column with at least two groups.")
     else:
         names = sectors[sector_col].tolist()
-        grid = (filtered[filtered["_date"].notna()]
-                .pivot_table(index="_p", columns=sector_col, values=value_col, aggfunc=agg)
-                .reindex(columns=names).fillna(0).sort_index())
-        if cumulative:
-            grid = grid.cumsum()
-        long = grid.reset_index().melt(id_vars="_p", var_name=sector_col, value_name=value_col)
+        if trend is not None and len(trend) >= 2:
+            label = "Period"
+            grid = (filtered[filtered["_date"].notna()]
+                    .pivot_table(index="_p", columns=sector_col, values=value_col, aggfunc=agg)
+                    .reindex(columns=names).fillna(0).sort_index())
+            if cumulative:
+                grid = grid.cumsum()
+            st.caption("Press play to watch the groups change over time.")
+        else:
+            # No dates: build the result up in equal batches, in file order
+            label = "Rows read"
+            steps = min(20, len(filtered))
+            ends = [round(len(filtered) * (i + 1) / steps) for i in range(steps)]
+            grid = pd.DataFrame([filtered.iloc[:end].groupby(sector_col)[value_col].agg(agg)
+                                 for end in ends], index=[f"{end:,}" for end in ends])
+            grid = grid.reindex(columns=names).fillna(0)
+            st.caption(f"Press play to watch the {how.lower()} build up row by row, in file order. "
+                       "This is not a time series.")
+        grid.index.name = "_step"
+        long = grid.reset_index().melt(id_vars="_step", var_name=sector_col, value_name=value_col)
         low, high = min(0, long[value_col].min()), max(0, long[value_col].max())
         fig = px.bar(long, x=value_col, y=sector_col, color=sector_col, orientation="h",
-                     animation_frame="_p", animation_group=sector_col, range_x=[low * 1.1, high * 1.1 or 1],
-                     color_discrete_sequence=COLORS, category_orders={sector_col: names},
-                     labels={"_p": "Period"})
-        fig.update_yaxes(title=None)
-        for button in fig.layout.updatemenus[0].buttons[:1]:
-            button.args[1]["frame"]["duration"] = 700
-            button.args[1]["transition"]["duration"] = 500
-        st.caption("Press play to watch the groups change over time.")
+                     animation_frame="_step", animation_group=sector_col,
+                     range_x=[low * 1.1, high * 1.1 or 1], color_discrete_sequence=COLORS,
+                     category_orders={sector_col: names}, labels={"_step": label})
+        fig.update_yaxes(title=None, type="category")
+        if fig.layout.updatemenus:
+            play = fig.layout.updatemenus[0].buttons[0]
+            play.args[1]["frame"]["duration"] = 700
+            play.args[1]["transition"]["duration"] = 500
         show(style(fig, 540).update_layout(showlegend=False))
 
 with data_tab:
