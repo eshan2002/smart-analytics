@@ -1,5 +1,8 @@
-﻿import html
+import html
+import io
+import re
 import warnings
+
 import numpy as np
 import pandas as pd
 import plotly.express as px
@@ -7,18 +10,20 @@ import plotly.graph_objects as go
 import streamlit as st
 
 warnings.filterwarnings("ignore")
-st.set_page_config(page_title="Smart Analytics", layout="wide", page_icon="🧠",
+st.set_page_config(page_title="Smart Analytics", layout="wide", page_icon="\U0001F9E0",
                    initial_sidebar_state="expanded")
 
 COLORS = ["#38bdf8", "#a78bfa", "#34d399", "#fbbf24", "#f472b6", "#fb7185",
           "#22d3ee", "#818cf8", "#a3e635", "#fb923c", "#e879f9", "#2dd4bf"]
 
+# ---------------- Style + animations ----------------
 CSS = """
 <style>
 .stApp { background: linear-gradient(-45deg,#070b17,#111a36,#0a2233,#160f30);
          background-size: 400% 400%; animation: bg 18s ease infinite; }
 @keyframes bg { 0%,100% {background-position:0% 50%} 50% {background-position:100% 50%} }
 header[data-testid="stHeader"] { background: transparent; }
+
 .hero { position:relative; overflow:hidden; padding:26px 30px; border-radius:22px;
         border:1px solid rgba(148,163,184,.18); background:rgba(17,26,54,.65);
         animation: up .7s ease both; }
@@ -35,6 +40,7 @@ header[data-testid="stHeader"] { background: transparent; }
 .dot { display:inline-block; width:9px; height:9px; margin-right:8px; border-radius:50%;
        background:#34d399; animation: pulse 1.6s infinite; }
 @keyframes pulse { 0% {box-shadow:0 0 0 0 rgba(52,211,153,.7)} 100% {box-shadow:0 0 0 11px rgba(52,211,153,0)} }
+
 .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:14px; margin:6px 0; }
 .card { padding:18px 20px; border-radius:18px; background:rgba(30,41,69,.7);
         border:1px solid rgba(148,163,184,.16); border-top:3px solid var(--c);
@@ -50,6 +56,7 @@ header[data-testid="stHeader"] { background: transparent; }
 @keyframes up { from {opacity:0; transform:translateY(22px)} to {opacity:1; transform:none} }
 @keyframes slide { from {opacity:0; transform:translateX(-30px)} to {opacity:1; transform:none} }
 @keyframes reveal { from {clip-path: inset(0 100% 0 0)} to {clip-path: inset(0 0 0 0)} }
+
 div[data-testid="stPlotlyChart"] { animation: reveal 1.3s ease both; }
 div[data-testid="stDataFrame"] { animation: up .8s ease both; }
 .stDownloadButton button { transition: transform .2s, box-shadow .2s; }
@@ -60,6 +67,7 @@ div[data-testid="stDataFrame"] { animation: up .8s ease both; }
 st.markdown(CSS, unsafe_allow_html=True)
 
 
+# ---------------- Helpers ----------------
 def clean_numeric(series):
     if pd.api.types.is_numeric_dtype(series):
         return series
@@ -68,7 +76,7 @@ def clean_numeric(series):
     return pd.to_numeric(s, errors="coerce")
 
 
-def try_parse_dates(series):
+def parse_period(series):
     s = series.astype(str).str.strip()
     if s.str.match(r"^\d{4}\.\d{1,2}$").mean() > 0.6:
         return pd.to_datetime(s.str.replace(".", "-", regex=False), format="%Y-%m", errors="coerce")
@@ -76,37 +84,57 @@ def try_parse_dates(series):
         return pd.to_datetime(s, format="%Y-%m", errors="coerce")
     if s.str.match(r"^\d{6}$").mean() > 0.6:
         return pd.to_datetime(s, format="%Y%m", errors="coerce")
-    if s.str.match(r"^\d{4}$").mean() > 0.8:
-        return pd.to_datetime(s + "-01-01", format="%Y-%m-%d", errors="coerce")
     return pd.to_datetime(s, errors="coerce", format="mixed")
 
 
-def detect_date_column(df):
-    name_hints = ["period", "date", "time", "month", "year", "quarter", "day", "dt", "timestamp"]
-    for hint in name_hints:
-        for c in df.columns:
-            if hint in c.lower():
-                parsed = try_parse_dates(df[c])
-                if parsed.notna().mean() > 0.5:
-                    return c, parsed
-    for c in df.columns:
-        if df[c].dtype == "object" or pd.api.types.is_numeric_dtype(df[c]):
-            parsed = try_parse_dates(df[c])
-            if parsed.notna().mean() > 0.7:
-                return c, parsed
-    return None, None
+def words(name):
+    return set(re.split(r"[^a-z0-9]+", str(name).lower())) - {""}
 
 
-def find_col(cols, candidates):
-    low = {c.lower(): c for c in cols}
-    for cand in candidates:
-        if cand.lower() in low:
-            return low[cand.lower()]
-    for cand in candidates:
-        for k, v in low.items():
-            if cand.lower() in k:
-                return v
+def pick(cols, names):
+    """Exact name first, then a whole word in the name. Never a loose substring."""
+    low = {str(c).lower(): c for c in cols}
+    for n in names:
+        if n in low:
+            return low[n]
+    for n in names:
+        for c in cols:
+            if n in words(c) and not words(c) & {"n", "num", "number", "id", "count", "index"}:
+                return c
     return None
+
+
+def read_dates(series):
+    text = series.dropna().astype(str).str.strip()
+    if text.empty:
+        return None
+    sample = text.head(300)
+    # Plain numbers are only dates when they look like 2024, 202403 or 2024.03
+    if pd.to_numeric(sample, errors="coerce").notna().mean() > 0.6:
+        if sample.str.match(r"^(19|20)\d{2}([.]?(0[1-9]|1[0-2]))?$").mean() < 0.9:
+            return None
+    try:
+        parsed = parse_period(series.where(series.notna(), ""))
+        if not pd.api.types.is_datetime64_any_dtype(parsed):
+            parsed = pd.to_datetime(series, errors="coerce", format="mixed", utc=True)
+        if getattr(parsed.dt, "tz", None) is not None:
+            parsed = parsed.dt.tz_localize(None)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return parsed if parsed.notna().sum() > 0.6 * len(text) else None
+
+
+@st.cache_data(show_spinner="Reading your file...")
+def load(data):
+    # Read everything as text first, so 2020.10 is not turned into 2020.1
+    raw = pd.read_csv(io.BytesIO(data), dtype=str)
+    numbers = {}
+    for c in raw.columns:
+        filled = raw[c].notna().sum()
+        converted = clean_numeric(raw[c])
+        if filled and converted.notna().sum() >= 0.9 * filled:
+            numbers[c] = converted
+    return raw, numbers
 
 
 def short(x):
@@ -116,11 +144,43 @@ def short(x):
     return f"{x:,.0f}"
 
 
+def num(x):
+    if pd.isna(x):
+        return "-"
+    return f"{x:,.2f}" if abs(x) < 1000 and x != int(x) else short(x)
+
+
 def card(label, value, sub="", color="#38bdf8", delay=0.0, tone=""):
     return (f'<div class="card" style="--c:{color};animation-delay:{delay}s">'
             f'<div class="label">{html.escape(label)}</div>'
             f'<div class="value">{html.escape(value)}</div>'
             f'<div class="sub {tone}">{html.escape(sub) or "&nbsp;"}</div></div>')
+
+
+COUNT_UP = """
+<script>
+(() => {
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  document.querySelectorAll('.card .value').forEach(el => {
+    const finalText = el.textContent;
+    const m = finalText.match(/^([+-]?)([\\d,]+(\\.\\d+)?)([KMBT%]?)$/);
+    if (!m) return;
+    const target = parseFloat(m[2].replace(/,/g, ''));
+    const places = m[3] ? m[3].length - 1 : 0;
+    const start = performance.now();
+    const step = now => {
+      const p = Math.min((now - start) / 1400, 1);
+      const v = target * (1 - Math.pow(1 - p, 3));
+      el.textContent = p < 1
+        ? m[1] + v.toLocaleString('en-US', {minimumFractionDigits: places, maximumFractionDigits: places}) + m[4]
+        : finalText;
+      if (p < 1) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  });
+})();
+</script>
+"""
 
 
 def style(fig, height=380):
@@ -142,124 +202,205 @@ def hero(subtitle):
 
 
 # ---------------- Load ----------------
-st.sidebar.markdown("## 📥 Data")
+st.sidebar.markdown("## \U0001F4E5 Data")
 file = st.sidebar.file_uploader("Upload CSV", type="csv")
 if file is None:
     hero("Upload your dataset in the sidebar to begin.")
     st.stop()
 
-df = pd.read_csv(file)
-
-auto_date_col, parsed_dates = detect_date_column(df)
-if auto_date_col:
-    df["_date"] = parsed_dates
-    df["_year"] = df["_date"].dt.year
-
-value_col = find_col(df.columns, ["values", "value", "amount", "total", "count", "sum"])
-if not value_col:
-    nums = df.select_dtypes(include=np.number).columns.tolist()
-    value_col = nums[0] if nums else None
-if not value_col:
-    st.error("No numeric metric column found.")
+try:
+    raw, numbers = load(file.getvalue())
+except (pd.errors.ParserError, pd.errors.EmptyDataError, UnicodeDecodeError) as err:
+    st.error(f"Could not read this CSV: {err}")
     st.stop()
-df[value_col] = clean_numeric(df[value_col])
 
-sector_col = find_col(df.columns, ["inst_sector", "sector", "industry", "category", "region", "type", "group", "source"])
-
-st.sidebar.markdown("### Manual overrides")
-date_options = ["(auto)"] + list(df.columns)
-manual_date = st.sidebar.selectbox("Date column", date_options, index=0)
-if manual_date != "(auto)":
-    parsed = try_parse_dates(df[manual_date])
-    if parsed.notna().any():
-        df["_date"] = parsed
-        df["_year"] = df["_date"].dt.year
-        auto_date_col = manual_date
-    else:
-        st.sidebar.warning(f"Could not parse '{manual_date}' as dates.")
-        auto_date_col = None
-
-if sector_col is None:
-    cat_candidates = [c for c in df.columns if df[c].dtype == "object" and df[c].nunique() <= 60]
-    if cat_candidates:
-        sector_col = cat_candidates[0]
-manual_sector = st.sidebar.selectbox("Sector column", ["(auto)"] + [c for c in df.columns if c != value_col],
-                                     index=0)
-if manual_sector != "(auto)":
-    sector_col = manual_sector
-
+df = raw.copy()
+for c, converted in numbers.items():
+    df[c] = converted
+cols = list(df.columns)
 st.sidebar.success(f"{len(df):,} rows loaded")
 
+# ---------------- Column choices ----------------
+st.sidebar.markdown("## \U0001F9E9 Columns")
+ROWS, NONE = "(count rows)", "(none)"
+
+useful = [c for c in numbers if not words(c) & {"id", "index", "unnamed", "code", "year", "month"}]
+guess_value = pick(useful, ["values", "value", "amount", "total", "sales", "revenue", "balance", "price"])
+if guess_value is None:
+    guess_value = useful[0] if useful else ROWS
+value_options = [ROWS] + list(numbers)
+value_col = st.sidebar.selectbox("Number to analyse", value_options, index=value_options.index(guess_value))
+
+guess_date = NONE
+for name in ["period", "date", "datetime", "timestamp", "time", "month", "year"]:
+    found = pick(cols, [name])
+    if found is not None and read_dates(raw[found]) is not None:
+        guess_date = found
+        break
+date_options = [NONE] + cols
+date_choice = st.sidebar.selectbox("Date column", date_options, index=date_options.index(guess_date))
+
+categories = [c for c in cols if 2 <= raw[c].nunique() <= 200]
+guess_cat = pick(categories, ["inst_sector", "sector", "industry", "category", "type", "status", "job", "region"])
+if guess_cat is None:
+    guess_cat = next((c for c in categories if c not in numbers and raw[c].nunique() <= 50), NONE)
+cat_options = [NONE] + categories
+cat_choice = st.sidebar.selectbox("Group by", cat_options, index=cat_options.index(guess_cat))
+
+if value_col == ROWS:
+    value_col, how = "Row count", "Sum"
+    df[value_col] = 1
+else:
+    how = st.sidebar.radio("Summarise by", ["Sum", "Average", "Median"], horizontal=True)
+agg = {"Sum": "sum", "Average": "mean", "Median": "median"}[how]
+
+period_col = None if date_choice == NONE else date_choice
+if period_col:
+    parsed = read_dates(raw[period_col])
+    if parsed is None:
+        st.sidebar.warning(f"'{period_col}' could not be read as dates.")
+        period_col = None
+    else:
+        df["_date"] = parsed
+sector_col = None if cat_choice in (NONE, value_col) else cat_choice
+
 # ---------------- Filters ----------------
-st.sidebar.markdown("## 🎛️ Filters")
+st.sidebar.markdown("## \U0001F39B\uFE0F Filters")
 filtered = df.copy()
 
-if auto_date_col and filtered["_date"].notna().any():
-    dmin, dmax = filtered["_date"].min().date(), filtered["_date"].max().date()
+trans_col = pick(cols, ["sna08trans", "trans"])
+if trans_col and trans_col not in (sector_col, value_col, period_col):
+    chosen_t = st.sidebar.multiselect(f"{trans_col} (empty = all)", sorted(raw[trans_col].dropna().unique()))
+    if chosen_t:
+        filtered = filtered[raw.loc[filtered.index, trans_col].isin(chosen_t)]
+
+if period_col:
+    dmin, dmax = df["_date"].min().date(), df["_date"].max().date()
     rng = st.sidebar.date_input("Date range", value=(dmin, dmax), min_value=dmin, max_value=dmax)
-    if len(rng) == 2:
-        filtered = filtered[filtered["_date"].between(pd.Timestamp(rng[0]), pd.Timestamp(rng[1]))]
+    if len(rng) == 2 and tuple(rng) != (dmin, dmax):
+        end = pd.Timestamp(rng[1]) + pd.Timedelta(days=1)
+        filtered = filtered[(filtered["_date"] >= pd.Timestamp(rng[0])) & (filtered["_date"] < end)]
 
 if sector_col:
-    filtered[sector_col] = filtered[sector_col].fillna("(blank)").astype(str)
-    ranked = filtered.groupby(sector_col)[value_col].sum().abs().sort_values(ascending=False).index.tolist()
-    if len(ranked) > 1:
-        limit = min(30, len(ranked))
-        top_n = st.sidebar.slider("Top N sectors", 1, limit, min(10, limit))
-        chosen_s = st.sidebar.multiselect(sector_col, ranked[:top_n], default=ranked[:top_n])
+    filtered[sector_col] = raw.loc[filtered.index, sector_col].fillna("(blank)")
+    chosen_s = st.sidebar.multiselect(f"{sector_col} (empty = all)",
+                                      filtered[sector_col].value_counts().index.tolist())
+    if chosen_s:
         filtered = filtered[filtered[sector_col].isin(chosen_s)]
 
-granularity = st.sidebar.radio("Granularity", ["Yearly", "Quarterly", "Monthly"])
-apply_ma = st.sidebar.checkbox("Add 3-period moving average", value=True)
-cumulative = st.sidebar.checkbox("Cumulative sum", value=False)
+granularity, apply_ma, cumulative = "Yearly", False, False
+if period_col:
+    granularity = st.sidebar.radio("Granularity", ["Yearly", "Quarterly", "Monthly"])
+    apply_ma = st.sidebar.checkbox("Add 3-period moving average", value=True)
+    cumulative = how == "Sum" and st.sidebar.checkbox("Cumulative sum", value=False)
 
 if filtered.empty:
-    hero("No rows match these filters.")
+    hero("No rows match these filters. Widen the date range or clear a filter.")
     st.stop()
 
 # ---------------- Calculations ----------------
-total = filtered[value_col].sum()
+total = filtered[value_col].agg(agg)
 trend = sectors = movers = None
 compare_note = ""
 
-if auto_date_col:
+if period_col:
     freq = {"Yearly": "Y", "Quarterly": "Q", "Monthly": "M"}[granularity]
     filtered["_p"] = filtered["_date"].dt.to_period(freq).astype(str)
     dated = filtered[filtered["_date"].notna()]
-    trend = dated.groupby("_p")[value_col].sum().reset_index().sort_values("_p")
+    trend = dated.groupby("_p")[value_col].agg(agg).reset_index().sort_values("_p")
     trend["change_%"] = trend[value_col].diff() / trend[value_col].shift().abs().replace(0, np.nan) * 100
+
+    # Fair year-on-year: compare the same months of both years
     latest = dated["_date"].max()
-    if pd.notna(latest):
-        year, month = latest.year, latest.month
-        same = dated[dated["_date"].dt.month <= month]
-        cur_rows = same[same["_date"].dt.year == year]
-        prev_rows = same[same["_date"].dt.year == year - 1]
-        compare_note = f"{year} vs {year - 1}, months up to {latest:%b}"
+    year, month = latest.year, latest.month
+    same = dated[dated["_date"].dt.month <= month]
+    cur_rows = same[same["_date"].dt.year == year]
+    prev_rows = same[same["_date"].dt.year == year - 1]
+    compare_note = f"{year} vs {year - 1}, months up to {latest:%b}"
 
 if sector_col:
-    sectors = (filtered.groupby(sector_col)[value_col].sum()
+    sectors = (filtered.groupby(sector_col)[value_col].agg(agg)
                .sort_values(ascending=False).head(12).reset_index())
+    if period_col:
+        movers = pd.DataFrame({"previous": prev_rows.groupby(sector_col)[value_col].agg(agg),
+                               "current": cur_rows.groupby(sector_col)[value_col].agg(agg)}).dropna()
+        movers["change"] = movers["current"] - movers["previous"]
+        movers["change_%"] = movers["change"] / movers["previous"].abs().replace(0, np.nan) * 100
+        movers = movers.dropna().sort_values("change_%", ascending=False)
 
 # ---------------- Header + KPIs ----------------
 hero(f"{file.name} | {len(filtered):,} of {len(df):,} rows | metric: {value_col}")
 
-cards = [card(f"Total {value_col}", short(total), f"{total:,.0f}", COLORS[0], .05),
+label = {"Sum": "Total", "Average": "Average", "Median": "Median"}[how]
+cards = [card(f"{label} {value_col}", num(total), f"{total:,.2f}", COLORS[0], .05),
          card("Rows", f"{len(filtered):,}", "after filters", COLORS[1], .15)]
-if auto_date_col and trend is not None and len(trend):
+if period_col and trend is not None and len(trend):
     cards.append(card("Latest period", str(latest)[:7], f"{len(trend)} {granularity.lower()} points", COLORS[2], .25))
-if sector_col and sectors is not None and len(sectors):
-    cards.append(card("Leading sector", str(sectors.iloc[0][sector_col]),
-                      short(sectors.iloc[0][value_col]), COLORS[4], .35))
-st.html('<div class="grid">' + "".join(cards) + "</div>", unsafe_allow_javascript=True)
+    cur_sum, prev_sum = cur_rows[value_col].agg(agg), prev_rows[value_col].agg(agg)
+    if prev_sum != 0:
+        pct = (cur_sum - prev_sum) / abs(prev_sum) * 100
+        cards.append(card("Year on year", f"{pct:+.1f}%", compare_note, COLORS[3], .35,
+                          "good" if pct >= 0 else "bad"))
+if sectors is not None and len(sectors):
+    cards.append(card("Top group", str(sectors.iloc[0][sector_col]),
+                      num(sectors.iloc[0][value_col]), COLORS[4], .45))
+st.html('<div class="grid">' + "".join(cards) + "</div>" + COUNT_UP, unsafe_allow_javascript=True)
+
+# ---------------- Smart insights ----------------
+insights = []
+unusual = pd.DataFrame()
+if trend is not None and len(trend) > 1:
+    peak = trend.loc[trend[value_col].idxmax()]
+    insights.append(f"Highest period: {peak['_p']} at {num(peak[value_col])}.")
+    points = dated.groupby("_p")["_date"].nunique().sort_index()
+    partial = points.iloc[-1] < points.iloc[-2]
+    move = trend["change_%"].iloc[:-1 if partial else None].dropna()
+    if partial:
+        insights.append(f"{trend['_p'].iloc[-1]} is incomplete, so it is not compared with earlier periods.")
+    elif len(move):
+        word = "rose" if move.iloc[-1] >= 0 else "fell"
+        insights.append(f"The latest period {word} {abs(move.iloc[-1]):.1f}% from the one before.")
+    if len(move) >= 6:
+        mad = (move - move.median()).abs().median()
+        if mad > 0:
+            unusual = trend.loc[move[(0.6745 * (move - move.median()) / mad).abs() > 3.5].index]
+            if len(unusual):
+                insights.append("Unusual jumps or drops: " + ", ".join(unusual["_p"].tail(5)) + ".")
+if how == "Sum" and sectors is not None and len(sectors) and total > 0 and (filtered[value_col].dropna() >= 0).all():
+    insights.append(f"{sectors.iloc[0][sector_col]} holds {sectors.iloc[0][value_col] / total:.1%} of the total.")
+if movers is not None and len(movers):
+    for row, name in ((movers.iloc[0], "Strongest"), (movers.iloc[-1], "Weakest")):
+        insights.append(f"{name} group year on year: {row.name} ({row['change_%']:+.1f}%).")
+        if len(movers) == 1:
+            break
+
+values = filtered[value_col].dropna()
+numeric_cols = [c for c in numbers if c in filtered and filtered[c].nunique() > 1]
+if value_col != "Row count" and len(values):
+    insights.append(f"Typical {value_col} is {num(values.median())} (median), "
+                    f"ranging from {num(values.min())} to {num(values.max())}.")
+    missing = filtered[value_col].isna().mean()
+    if missing > 0:
+        insights.append(f"{missing:.1%} of rows have no {value_col}.")
+related = pd.Series(dtype=float)
+if value_col in numeric_cols and len(numeric_cols) > 1:
+    related = filtered[numeric_cols].corr()[value_col].drop(value_col).dropna()
+    if len(related) and related.abs().max() >= 0.3:
+        top_name = related.abs().idxmax()
+        insights.append(f"Most closely linked column: {top_name} (correlation {related[top_name]:+.2f}).")
+if how != "Sum" and sectors is not None and len(sectors) and period_col is None:
+    insights.append(f"Highest group: {sectors.iloc[0][sector_col]} at {num(sectors.iloc[0][value_col])}.")
 
 # ---------------- Tabs ----------------
 overview, sector_tab, race, data_tab = st.tabs(
-    ["📈 Overview", "🏆 Sectors", "🎬 Animated race", "🗂️ Data"])
+    ["\U0001F4C8 Overview", "\U0001F3C6 Groups", "\U0001F3AC Animated race", "\U0001F5C2\uFE0F Data"])
 
 with overview:
-    if trend is None or trend.empty:
-        st.info("No readable date column, so time charts are hidden. Pick a Date column in the sidebar.")
-    else:
+    if insights:
+        st.subheader("Smart insights")
+        st.html("".join(f'<div class="insight" style="--c:{COLORS[i % 12]};animation-delay:{i * .18}s">'
+                        f'{html.escape(t)}</div>' for i, t in enumerate(insights)))
+    if trend is not None and not trend.empty:
         st.subheader(f"{value_col} over time")
         y = trend[value_col].cumsum() if cumulative else trend[value_col]
         fig = go.Figure(go.Scatter(x=trend["_p"], y=y, name=value_col, mode="lines+markers",
@@ -268,14 +409,38 @@ with overview:
         if apply_ma and len(trend) >= 3:
             fig.add_scatter(x=trend["_p"], y=y.rolling(3).mean(), name="3-period average",
                             line=dict(color=COLORS[9], width=2, dash="dot"))
+        if len(unusual) and not cumulative:
+            fig.add_scatter(x=unusual["_p"], y=unusual[value_col], name="Unusual", mode="markers",
+                            marker=dict(size=14, color=COLORS[5], symbol="diamond"))
         fig.update_xaxes(type="category")
         show(style(fig, 400))
         st.dataframe(trend.tail(12).style.format({value_col: "{:,.0f}", "change_%": "{:+.1f}%"}, na_rep="-"),
                      width="stretch", hide_index=True)
 
+    if value_col != "Row count" and len(values):
+        st.subheader(f"How {value_col} is spread")
+        show(style(px.histogram(filtered, x=value_col, nbins=40, color_discrete_sequence=COLORS), 340))
+    if len(related):
+        st.subheader(f"What moves with {value_col}")
+        best = related.reindex(related.abs().sort_values(ascending=False).head(12).index)
+        fig = px.bar(x=best.values, y=best.index.astype(str), orientation="h",
+                     color=best.values, color_continuous_scale="RdBu", range_color=[-1, 1],
+                     labels={"x": "Correlation", "y": ""})
+        fig.update_yaxes(autorange="reversed")
+        show(style(fig, 380).update_layout(coloraxis_showscale=False))
+    if period_col is None:
+        if sectors is not None and len(sectors):
+            st.subheader(f"{how} of {value_col} by {sector_col}")
+            fig = px.bar(sectors, x=sector_col, y=value_col, color=sector_col,
+                         color_discrete_sequence=COLORS)
+            fig.update_xaxes(type="category")
+            show(style(fig, 360).update_layout(showlegend=False))
+        st.info("No date column selected, so time charts are hidden. If your file has one, "
+                "pick it under 'Date column' in the sidebar.")
+
 with sector_tab:
     if sectors is None or sectors.empty:
-        st.info("No sector column found. Pick a Sector column in the sidebar.")
+        st.info("Pick a column under 'Group by' in the sidebar.")
     else:
         left, right = st.columns([3, 2])
         with left:
@@ -284,19 +449,35 @@ with sector_tab:
             fig.update_yaxes(autorange="reversed", title=None)
             show(style(fig, 430).update_layout(showlegend=False))
         with right:
-            if (sectors[value_col] >= 0).all() and sectors[value_col].sum() > 0:
+            if how == "Sum" and (sectors[value_col] >= 0).all() and sectors[value_col].sum() > 0:
                 fig = px.pie(sectors, names=sector_col, values=value_col, hole=.62,
                              color_discrete_sequence=COLORS)
                 fig.update_traces(textinfo="percent", textposition="inside")
                 show(style(fig, 430).update_layout(showlegend=False))
+            else:
+                st.info("The share chart needs a Sum with no negative totals.")
+        if period_col:
+            st.subheader(f"{sector_col} by period")
+            pivot = filtered[filtered["_date"].notna()].pivot_table(
+                index=sector_col, columns="_p", values=value_col, aggfunc=agg)
+            pivot = pivot.reindex(sectors[sector_col])
+            fig = px.imshow(pivot, aspect="auto", color_continuous_scale="Viridis")
+            fig.update_xaxes(type="category", title=None)
+            fig.update_yaxes(title=None)
+            show(style(fig, 430))
+        if movers is not None and len(movers):
+            st.subheader("Biggest movers")
+            st.caption(compare_note)
+            st.dataframe(movers.style.format({"previous": "{:,.0f}", "current": "{:,.0f}",
+                                              "change": "{:+,.0f}", "change_%": "{:+.1f}%"}), width="stretch")
 
 with race:
     if sectors is None or trend is None or len(trend) < 2:
-        st.info("The race needs a sector column and at least two periods.")
+        st.info("The race needs a date column, a 'Group by' column and at least two periods.")
     else:
         names = sectors[sector_col].tolist()
         grid = (filtered[filtered["_date"].notna()]
-                .pivot_table(index="_p", columns=sector_col, values=value_col, aggfunc="sum")
+                .pivot_table(index="_p", columns=sector_col, values=value_col, aggfunc=agg)
                 .reindex(columns=names).fillna(0).sort_index())
         if cumulative:
             grid = grid.cumsum()
@@ -307,11 +488,15 @@ with race:
                      color_discrete_sequence=COLORS, category_orders={sector_col: names},
                      labels={"_p": "Period"})
         fig.update_yaxes(title=None)
-        st.caption("Press play to watch sectors change over time.")
+        for button in fig.layout.updatemenus[0].buttons[:1]:
+            button.args[1]["frame"]["duration"] = 700
+            button.args[1]["transition"]["duration"] = 500
+        st.caption("Press play to watch the groups change over time.")
         show(style(fig, 540).update_layout(showlegend=False))
 
 with data_tab:
     view = filtered.drop(columns=["_p", "_date"], errors="ignore")
+    st.caption("Showing the first 500 rows. The download has all filtered rows.")
     st.dataframe(view.head(500), width="stretch", hide_index=True)
-    st.download_button("⬇️ Download filtered CSV", view.to_csv(index=False).encode("utf-8"),
+    st.download_button("\u2B07\uFE0F Download filtered CSV", view.to_csv(index=False).encode("utf-8"),
                        file_name="filtered.csv", mime="text/csv")
